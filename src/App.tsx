@@ -3,10 +3,12 @@ import { GlassSwitch } from "glass-ui";
 import {
   AppInfo,
   Progress,
+  PromptInfo,
   beginInstall,
   beginUninstall,
   beginUpdate,
   chooseDir,
+  chooseFile,
   getAppInfo,
   onProgress,
   win,
@@ -17,6 +19,7 @@ type Phase =
   | "loading"
   | "welcome"
   | "config"
+  | "prompts"
   | "folder"
   | "progress"
   | "done"
@@ -49,6 +52,7 @@ const UNINSTALL_STAGE_LABEL: Record<string, string> = {
 
 const SECTION_TITLE: Partial<Record<Phase, string>> = {
   config: "Settings",
+  prompts: "Setup",
   folder: "Install Folder",
   progress: "Installing",
   done: "Lift off",
@@ -57,7 +61,7 @@ const SECTION_TITLE: Partial<Record<Phase, string>> = {
   uninstalled: "Uninstalled",
 };
 
-const MARQUEE_TEXT = (Array.from({ length: 12 }, () => "moonshift studio").join("   ·   ") + "   ·   ");
+const MARQUEE_TEXT = Array.from({ length: 12 }, () => "moonshift studio").join("   ·   ") + "   ·   ";
 
 function MarqueeStrips() {
   return (
@@ -78,6 +82,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [dir, setDir] = useState("");
+  const [promptValues, setPromptValues] = useState<Record<string, string>>({});
+  const [promptIndex, setPromptIndex] = useState(0);
   const [opts, setOpts] = useState({
     startMenu: true,
     desktop: false,
@@ -93,6 +99,9 @@ export default function App() {
       setInfo(i);
       modeRef.current = i.mode;
       setDir(i.existing_dir ?? i.default_dir);
+      setPromptValues(
+        Object.fromEntries(i.prompts.map((prompt) => [prompt.id, prompt.value])),
+      );
       if (i.mode === "update") {
         setPhase("progress");
         beginUpdate(i.restart, i.app_args);
@@ -124,30 +133,63 @@ export default function App() {
   }, []);
 
   const isPill = info?.mode === "update";
+  const prompts = info?.prompts ?? [];
+  const needsDir = info?.needs_dir ?? false;
+  const currentPrompt: PromptInfo | undefined = prompts[promptIndex];
+  const showOptions =
+    info != null &&
+    (info.can_start_menu || info.can_desktop || info.can_autostart || info.can_launch);
+
+  const startInstall = () => {
+    if (needsDir && !dir.trim()) return;
+    setPhase("progress");
+    void beginInstall({
+      dir,
+      startMenu: opts.startMenu,
+      desktop: opts.desktop,
+      autostart: opts.autostart,
+      launchAfter: opts.launchAfter,
+      prompts: promptValues,
+    });
+  };
+
+  const goToSetup = () => {
+    if (prompts.length > 0) {
+      setPromptIndex(0);
+      setPhase("prompts");
+    } else if (needsDir) {
+      setPhase("folder");
+    } else {
+      startInstall();
+    }
+  };
 
   const advance = () => {
     if (phase === "welcome") {
-      setPhase("config");
+      if (showOptions) setPhase("config");
+      else goToSetup();
     } else if (phase === "config") {
-      setPhase("folder");
+      goToSetup();
+    } else if (phase === "prompts") {
+      if (promptIndex + 1 < prompts.length) setPromptIndex(promptIndex + 1);
+      else if (needsDir) setPhase("folder");
+      else startInstall();
     } else if (phase === "folder") {
-      if (!dir.trim()) return;
-      setPhase("progress");
-      void beginInstall({
-        dir,
-        startMenu: opts.startMenu,
-        desktop: opts.desktop,
-        autostart: opts.autostart,
-        launchAfter: opts.launchAfter,
-      });
+      startInstall();
     } else if (phase === "done" || phase === "uninstalled") {
       void win.close();
     }
   };
 
+  const promptReady =
+    currentPrompt != null &&
+    (!currentPrompt.required ||
+      (promptValues[currentPrompt.id] ?? "").trim().length > 0);
+
   const arrowEnabled =
     phase === "welcome" ||
     phase === "config" ||
+    (phase === "prompts" && promptReady) ||
     (phase === "folder" && dir.trim().length > 0) ||
     phase === "done" ||
     phase === "uninstalled";
@@ -155,9 +197,11 @@ export default function App() {
   const title =
     phase === "welcome"
       ? info?.app_name || "Deploy"
-      : phase === "progress" && modeRef.current === "uninstall"
-        ? "Uninstalling"
-        : (SECTION_TITLE[phase] ?? info?.app_name) || "Deploy";
+      : phase === "prompts"
+        ? currentPrompt?.title ?? info?.app_name ?? "Setup"
+        : phase === "progress" && modeRef.current === "uninstall"
+          ? "Uninstalling"
+          : (SECTION_TITLE[phase] ?? info?.app_name) || "Deploy";
   const showVersion = phase === "welcome";
   const subtitle =
     phase === "done"
@@ -184,26 +228,34 @@ export default function App() {
               />
               <div className="config-side">
                 <div className="options">
-                  <Toggle
-                    label="Start menu shortcut"
-                    checked={opts.startMenu}
-                    onChange={(v) => setOpts({ ...opts, startMenu: v })}
-                  />
-                  <Toggle
-                    label="Desktop shortcut"
-                    checked={opts.desktop}
-                    onChange={(v) => setOpts({ ...opts, desktop: v })}
-                  />
-                  <Toggle
-                    label="Start automatically at login"
-                    checked={opts.autostart}
-                    onChange={(v) => setOpts({ ...opts, autostart: v })}
-                  />
-                  <Toggle
-                    label="Launch when finished"
-                    checked={opts.launchAfter}
-                    onChange={(v) => setOpts({ ...opts, launchAfter: v })}
-                  />
+                  {info.can_start_menu && (
+                    <Toggle
+                      label="Start menu shortcut"
+                      checked={opts.startMenu}
+                      onChange={(v) => setOpts({ ...opts, startMenu: v })}
+                    />
+                  )}
+                  {info.can_desktop && (
+                    <Toggle
+                      label="Desktop shortcut"
+                      checked={opts.desktop}
+                      onChange={(v) => setOpts({ ...opts, desktop: v })}
+                    />
+                  )}
+                  {info.can_autostart && (
+                    <Toggle
+                      label="Start automatically at login"
+                      checked={opts.autostart}
+                      onChange={(v) => setOpts({ ...opts, autostart: v })}
+                    />
+                  )}
+                  {info.can_launch && (
+                    <Toggle
+                      label="Launch when finished"
+                      checked={opts.launchAfter}
+                      onChange={(v) => setOpts({ ...opts, launchAfter: v })}
+                    />
+                  )}
                 </div>
                 <ArrowButton onAdvance={advance} enabled={arrowEnabled} />
               </div>
@@ -211,6 +263,7 @@ export default function App() {
           ) : (
             <Header
               key={phase}
+              info={info}
               title={title}
               showVersion={showVersion}
               subtitle={subtitle}
@@ -220,6 +273,15 @@ export default function App() {
             />
           )}
           {info == null && <div className="center muted">Loading…</div>}
+          {info != null && phase === "prompts" && currentPrompt != null && (
+            <PromptScreen
+              prompt={currentPrompt}
+              value={promptValues[currentPrompt.id] ?? ""}
+              setValue={(value) =>
+                setPromptValues({ ...promptValues, [currentPrompt.id]: value })
+              }
+            />
+          )}
           {info != null && phase === "folder" && (
             <FolderScreen dir={dir} setDir={setDir} />
           )}
@@ -314,6 +376,62 @@ function Header({
         <ArrowButton onAdvance={onAdvance} enabled={arrowEnabled} />
       )}
     </header>
+  );
+}
+
+function PromptScreen({
+  prompt,
+  value,
+  setValue,
+}: {
+  prompt: PromptInfo;
+  value: string;
+  setValue: (value: string) => void;
+}) {
+  const browse = () => {
+    const pick =
+      prompt.kind === "file"
+        ? chooseFile(value, prompt.label)
+        : chooseDir(value);
+    void pick.then((picked) => {
+      if (picked) setValue(picked);
+    });
+  };
+  return (
+    <div className="screen">
+      {prompt.description && (
+        <p className="muted prompt-description">{prompt.description}</p>
+      )}
+      {prompt.suggestions.length > 0 && (
+        <div className="dir-row">
+          <select
+            className="dir-input"
+            value={prompt.suggestions.some((s) => s.value === value) ? value : ""}
+            onChange={(e) => {
+              if (e.target.value) setValue(e.target.value);
+            }}
+          >
+            <option value="">Detected installations</option>
+            {prompt.suggestions.map((suggestion) => (
+              <option key={suggestion.value} value={suggestion.value}>
+                {suggestion.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      <div className="dir-row">
+        <input
+          className="dir-input"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          spellCheck={false}
+        />
+        <button className="btn" onClick={browse}>
+          Browse…
+        </button>
+      </div>
+    </div>
   );
 }
 

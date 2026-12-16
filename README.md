@@ -18,7 +18,7 @@ relative to the file itself:
   "appName": "App",
   "description": "...",
   "publisher": "Publisher",
-  "identityName": "Publisher.App",        // sparse MSIX identity (optional but recommended)
+  "identityName": "Publisher.App",        // ARP/MSIX identity (optional)
   "identityPublisher": "CN=Publisher",    // must match the signing cert subject
   "identityCapabilities": ["runFullTrust", "unvirtualizedResources", "..."], // optional extras, e.g. graphicsCaptureProgrammatic
   "versionSource": "../src-tauri/tauri.conf.json",
@@ -31,16 +31,43 @@ relative to the file itself:
   "iconPath": "../src-tauri/icons/128x128.png",
   "certPath": "dist/App.cer",             // produced by make-identity-package.ps1
   "msixPath": "dist/App.Identity.msix",   // produced by make-identity-package.ps1
+  "prompts": [
+    {
+      "id": "pluginsDir",
+      "title": "Plug-ins",
+      "label": "Plug-ins folder",
+      "description": "Where the host application loads plugins from.",
+      "kind": "afterEffects",             // folder | file | afterEffects
+      "default": "",
+      "required": true
+    }
+  ],
+  "registryValues": [
+    { "key": "Software\\Vendor\\App", "name": "Enabled", "value": "1" }
+  ],
   "payload": [
     { "path": "../src-tauri/target/release/app.exe", "name": "app.exe" },
-    { "path": "../src-tauri/target/release/helper.exe", "name": "helper.exe" }
+    {
+      "path": "../build/cep-pack/com.example.panel",
+      "name": "com.example.panel",
+      "dir": true,                        // embed the whole directory tree
+      "dest": "{pluginsDir}\\com.example.panel" // {promptId}, %ENV%, {installDir}
+    }
   ]
 }
 ```
 
-`payload` and `versionSource` are required; `iconPath`, `certPath`,
-`msixPath`, and the identity fields are optional (a build without them skips
-the corresponding install steps).
+`payload` and `versionSource` are required. `iconPath`, `certPath`,
+`msixPath`, identity fields, `launchExe`, shortcut names, `processes`,
+`prompts`, and `registryValues` are optional (a build without them skips the
+corresponding install steps).
+
+`prompts` are asked before copying files. The answer is stored in the registry
+and substituted into payload `dest` templates as `{id}`. `afterEffects` prompts
+auto-detect installed After Effects versions and default to their `Plug-ins`
+folder. Payload items with a `dest` install outside the app directory; `dir:
+true` copies a directory tree. `registryValues` are written under
+`HKEY_CURRENT_USER` at install time and removed on uninstall.
 
 ## CLI
 

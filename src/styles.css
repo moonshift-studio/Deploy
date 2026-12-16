@@ -242,6 +242,10 @@ body {
   text-align: center;
 }
 
+.prompt-description {
+  text-align: left;
+}
+
 .dir-row {
   width: 100%;
   display: flex;

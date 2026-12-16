@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 use crate::apppack::{join_dir, AppPack};
-use crate::assets::{APP_VERSION, CERT_CER, IDENTITY_MSIX, PAYLOAD_FILES};
+use crate::assets::{
+    APP_VERSION, CERT_CER, IDENTITY_MSIX, PAYLOAD_BYTES, PAYLOAD_ITEMS,
+};
 use crate::cert;
 use crate::files;
 use crate::identity;
@@ -23,6 +27,7 @@ pub struct InstallOptions {
     pub desktop: bool,
     pub autostart: bool,
     pub launch_after: bool,
+    pub prompts: HashMap<String, String>,
 }
 
 pub type Sink<'a> = &'a mut (dyn FnMut(Progress) + Send);
@@ -58,16 +63,71 @@ fn resolve_install_dir(pack: &AppPack, requested: Option<String>) -> String {
 /// The rough installed size for the Add/Remove Programs record: every
 /// embedded payload file plus the sparse identity package, in KB.
 fn payload_size_kb() -> u32 {
-    let bytes: usize = PAYLOAD_FILES.iter().map(|f| f.bytes.len()).sum::<usize>()
-        + IDENTITY_MSIX.map_or(0, |b| b.len());
+    let bytes = PAYLOAD_BYTES + IDENTITY_MSIX.map_or(0, |b| b.len());
     ((bytes + 1023) / 1024).max(1) as u32
+}
+
+/// Variables available to payload `dest` templates. Prompt answers plus a few
+/// built-ins (`installDir`, `appName`, environment variables).
+fn payload_vars(
+    pack: &AppPack,
+    dir: &str,
+    prompts: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut vars = prompts.clone();
+    vars.insert("installDir".to_string(), dir.to_string());
+    vars.insert("appName".to_string(), pack.app_name.clone());
+    for key in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            vars.insert(key.to_string(), value);
+        }
+    }
+    vars
+}
+
+fn resolved_prompts(pack: &AppPack, stored: HashMap<String, String>) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    for prompt in &pack.prompts {
+        let value = stored
+            .get(&prompt.id)
+            .cloned()
+            .unwrap_or_else(|| prompt.resolved_default());
+        values.insert(prompt.id.clone(), value);
+    }
+    values
+}
+
+fn validate_prompts(pack: &AppPack, prompts: &HashMap<String, String>) -> Result<(), String> {
+    for prompt in &pack.prompts {
+        let value = prompts.get(&prompt.id).map(|s| s.trim()).unwrap_or("");
+        if prompt.required && value.is_empty() {
+            return Err(format!(
+                "{} is required. {}",
+                prompt.label,
+                prompt.description.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_identity() -> bool {
+    !IDENTITY_MSIX.map_or(true, |b| b.is_empty())
 }
 
 pub fn install(pack: &AppPack, opts: &InstallOptions, sink: Sink) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     report(sink, "prepare", "Preparing installation", 4, false);
 
-    if PAYLOAD_FILES.is_empty() {
+    if PAYLOAD_ITEMS.is_empty() {
         return Err("no payload embedded in this build".to_string());
     }
 
@@ -75,16 +135,18 @@ pub fn install(pack: &AppPack, opts: &InstallOptions, sink: Sink) -> Result<(), 
     if dir.is_empty() {
         return Err("no install directory chosen".to_string());
     }
-    let exe = pack.installed_exe(&dir);
-    if std::path::Path::new(&exe).is_file() {
-        if !files::kill_processes(&pack.processes, 4) {
+    if let Some(exe) = pack.installed_exe(&dir) {
+        if std::path::Path::new(&exe).is_file() && !files::kill_processes(&pack.processes, 4) {
             return Err("the app is still running and could not be closed".to_string());
         }
     }
+    let prompts = resolved_prompts(pack, opts.prompts.clone());
+    validate_prompts(pack, &prompts)?;
+    let vars = payload_vars(pack, &dir, &prompts);
     report(sink, "prepare", "Environment ready", 12, false);
 
     report(sink, "files", "Copying application files", 18, false);
-    files::stage_payload(&dir, PAYLOAD_FILES).map_err(|e| {
+    files::stage_payload(&dir, &vars).map_err(|e| {
         report_err(sink, "files", &e, 20);
         e
     })?;
@@ -94,78 +156,68 @@ pub fn install(pack: &AppPack, opts: &InstallOptions, sink: Sink) -> Result<(), 
     })?;
 
     if !CERT_CER.map_or(true, |b| b.is_empty()) {
-        report(sink, "cert", "Establishing trust", 34, false);
-        let identity_needed = !IDENTITY_MSIX.map_or(true, |b| b.is_empty());
-        cert::trust_certificate(CERT_CER.unwrap_or(&[]), &pack.identity_publisher, identity_needed)
-            .map_err(|e| {
-                report_err(sink, "cert", &e, 38);
-                e
-            })?;
+        if let Some(publisher) = pack.identity_publisher() {
+            report(sink, "cert", "Establishing trust", 34, false);
+            cert::trust_certificate(CERT_CER.unwrap_or(&[]), publisher, has_identity()).map_err(
+                |e| {
+                    report_err(sink, "cert", &e, 38);
+                    e
+                },
+            )?;
+        }
     }
 
     let mut package_full_name = None;
-    if !IDENTITY_MSIX.map_or(true, |b| b.is_empty()) {
+    if has_identity() {
         report(sink, "identity", "Registering with Windows", 52, false);
-        let existing = identity::find_registered_package_full_names(&pack.identity_name)
+        let existing = identity::find_registered_package_full_names(pack.identity_name())
             .unwrap_or_default();
         for name in &existing {
             if let Err(e) = identity::unregister_by_full_name(name) {
                 log_line(&format!("ignoring unregister error for {name}: {e}"));
             }
         }
-        let msix_dest = files::stage_file(&dir, "identity.msix", IDENTITY_MSIX.unwrap_or(&[])).map_err(|e| {
-            report_err(sink, "identity", &e, 56);
-            e
-        })?;
-        let full = identity::register_sparse(&msix_dest, &dir, &pack.identity_name).map_err(|e| {
+        let msix_dest =
+            files::stage_file(&dir, "identity.msix", IDENTITY_MSIX.unwrap_or(&[])).map_err(|e| {
+                report_err(sink, "identity", &e, 56);
+                e
+            })?;
+        let full = identity::register_sparse(&msix_dest, &dir, pack.identity_name()).map_err(|e| {
             report_err(sink, "identity", &e, 60);
             e
         })?;
         package_full_name = Some(full);
     }
 
-    if opts.start_menu {
-        report(sink, "shortcuts", "Creating Start menu shortcut", 72, false);
-        if let Ok(programs) = files::start_menu_dir() {
-            let lnk = join_dir(&programs, &format!("{}.lnk", pack.start_menu_name));
-            let icon = pack.installed_exe(&dir);
-            let _ = files::create_shortcut(
-                &lnk,
-                &exe,
-                "",
-                &dir,
-                &pack.description,
-                &icon,
-            )
-            .inspect_err(|e| log_line(e));
-            let uninstall_lnk = join_dir(
-                &programs,
-                &format!("Uninstall {}.lnk", pack.start_menu_name),
-            );
-            let _ = files::create_shortcut(
-                &uninstall_lnk,
-                &uninstaller,
-                "/uninstall",
-                &dir,
-                &format!("Remove {}", pack.app_name),
-                &uninstaller,
-            )
-            .inspect_err(|e| log_line(e));
+    let start_menu = opts.start_menu.then(|| pack.start_menu_name()).flatten();
+    let launch_exe = pack.installed_exe(&dir);
+    if let Some(name) = start_menu {
+        if let Some(exe) = &launch_exe {
+            report(sink, "shortcuts", "Creating Start menu shortcut", 72, false);
+            if let Ok(programs) = files::start_menu_dir() {
+                let lnk = join_dir(&programs, &format!("{name}.lnk"));
+                let _ = files::create_shortcut(&lnk, exe, "", &dir, &pack.description, exe)
+                    .inspect_err(|e| log_line(e));
+                let uninstall_lnk = join_dir(&programs, &format!("Uninstall {name}.lnk"));
+                let _ = files::create_shortcut(
+                    &uninstall_lnk,
+                    &uninstaller,
+                    "/uninstall",
+                    &dir,
+                    &format!("Remove {}", pack.app_name),
+                    &uninstaller,
+                )
+                .inspect_err(|e| log_line(e));
+            }
         }
     }
     if opts.desktop {
-        if let Ok(desktop) = files::desktop_dir() {
-            let lnk = join_dir(&desktop, &format!("{}.lnk", pack.start_menu_name));
-            let icon = pack.installed_exe(&dir);
-            let _ = files::create_shortcut(
-                &lnk,
-                &exe,
-                "",
-                &dir,
-                &pack.description,
-                &icon,
-            )
-            .inspect_err(|e| log_line(e));
+        if let (Some(name), Some(exe)) = (pack.start_menu_name(), &launch_exe) {
+            if let Ok(desktop) = files::desktop_dir() {
+                let lnk = join_dir(&desktop, &format!("{name}.lnk"));
+                let _ = files::create_shortcut(&lnk, exe, "", &dir, &pack.description, exe)
+                    .inspect_err(|e| log_line(e));
+            }
         }
     }
 
@@ -176,14 +228,22 @@ pub fn install(pack: &AppPack, opts: &InstallOptions, sink: Sink) -> Result<(), 
     registry::set_uninstall_record(pack, &dir, APP_VERSION, &uninstaller, payload_size_kb())
         .inspect_err(|e| log_line(e))
         .ok();
+    registry::set_prompt_values(pack, &prompts)
+        .inspect_err(|e| log_line(e))
+        .ok();
+    registry::set_registry_values(&pack.registry_values)
+        .inspect_err(|e| log_line(e))
+        .ok();
 
-    if opts.autostart {
+    if opts.autostart && launch_exe.is_some() {
         let _ = registry::set_autostart(pack, &dir);
     }
 
     if opts.launch_after {
-        report(sink, "launch", "Launching", 94, false);
-        files::launch_app(&exe, &dir, &[]).ok();
+        if let Some(exe) = &launch_exe {
+            report(sink, "launch", "Launching", 94, false);
+            files::launch_app(exe, &dir, &[]).ok();
+        }
     }
     report(sink, "done", "Installation complete", 100, true);
     log_line(&format!("install finished in {:?}", t0.elapsed()));
@@ -201,16 +261,21 @@ pub fn update(
     report(sink, "prepare", "Checking for the previous installation", 5, false);
 
     let dir = resolve_install_dir(pack, requested_dir);
-    let exe = pack.installed_exe(&dir);
-    if !std::path::Path::new(&exe).is_file() {
-        let fallback = pack.resolved_default_dir();
-        if std::path::Path::new(&pack.installed_exe(&fallback)).is_file() {
-            update(pack, Some(fallback), app_args, restart, sink)?;
-            return Ok(());
+    if let Some(exe) = pack.installed_exe(&dir) {
+        if !std::path::Path::new(&exe).is_file() {
+            let fallback = pack.resolved_default_dir();
+            if pack
+                .installed_exe(&fallback)
+                .map(|fallback_exe| std::path::Path::new(&fallback_exe).is_file())
+                .unwrap_or(false)
+            {
+                update(pack, Some(fallback), app_args, restart, sink)?;
+                return Ok(());
+            }
+            let e = format!("no previous installation found at {dir}");
+            report_err(sink, "prepare", &e, 8);
+            return Err(e);
         }
-        let e = format!("no previous installation found at {dir}");
-        report_err(sink, "prepare", &e, 8);
-        return Err(e);
     }
 
     if !files::kill_processes(&pack.processes, 6) {
@@ -219,8 +284,12 @@ pub fn update(
         return Err(e);
     }
 
+    let prompts = resolved_prompts(pack, registry::get_prompt_values(pack));
+    validate_prompts(pack, &prompts)?;
+    let vars = payload_vars(pack, &dir, &prompts);
+
     report(sink, "files", "Updating application files", 20, false);
-    files::stage_payload(&dir, PAYLOAD_FILES).map_err(|e| {
+    files::stage_payload(&dir, &vars).map_err(|e| {
         report_err(sink, "files", &e, 24);
         e
     })?;
@@ -230,25 +299,27 @@ pub fn update(
     })?;
 
     if !CERT_CER.map_or(true, |b| b.is_empty()) {
-        report(sink, "cert", "Verifying trust", 38, false);
-        let identity_needed = !IDENTITY_MSIX.map_or(true, |b| b.is_empty());
-        cert::trust_certificate(CERT_CER.unwrap_or(&[]), &pack.identity_publisher, identity_needed).ok();
+        if let Some(publisher) = pack.identity_publisher() {
+            report(sink, "cert", "Verifying trust", 38, false);
+            cert::trust_certificate(CERT_CER.unwrap_or(&[]), publisher, has_identity()).ok();
+        }
     }
 
-    if !IDENTITY_MSIX.map_or(true, |b| b.is_empty()) {
+    if has_identity() {
         report(sink, "identity", "Refreshing Windows registration", 52, false);
-        let msix_dest = files::stage_file(&dir, "identity.msix", IDENTITY_MSIX.unwrap_or(&[])).map_err(|e| {
-            report_err(sink, "identity", &e, 56);
-            e
-        })?;
-        let existing = identity::find_registered_package_full_names(&pack.identity_name)
+        let msix_dest = files::stage_file(&dir, "identity.msix", IDENTITY_MSIX.unwrap_or(&[]))
+            .map_err(|e| {
+                report_err(sink, "identity", &e, 56);
+                e
+            })?;
+        let existing = identity::find_registered_package_full_names(pack.identity_name())
             .unwrap_or_default();
         for name in &existing {
             if let Err(e) = identity::unregister_by_full_name(name) {
                 log_line(&format!("ignoring unregister error for {name}: {e}"));
             }
         }
-        match identity::register_sparse(&msix_dest, &dir, &pack.identity_name) {
+        match identity::register_sparse(&msix_dest, &dir, pack.identity_name()) {
             Ok(full) => {
                 registry::set_install_record(pack, &dir, APP_VERSION, Some(&full))
                     .inspect_err(|e| log_line(e))
@@ -259,7 +330,9 @@ pub fn update(
                     report_err(sink, "identity", &e, 60);
                     return Err(e);
                 }
-                log_line(&format!("identity re-registration failed, keeping previous: {e}"));
+                log_line(&format!(
+                    "identity re-registration failed, keeping previous: {e}"
+                ));
             }
         }
     }
@@ -276,12 +349,20 @@ pub fn update(
     registry::set_uninstall_record(pack, &dir, APP_VERSION, &uninstaller, payload_size_kb())
         .inspect_err(|e| log_line(e))
         .ok();
+    registry::set_prompt_values(pack, &prompts)
+        .inspect_err(|e| log_line(e))
+        .ok();
+    registry::set_registry_values(&pack.registry_values)
+        .inspect_err(|e| log_line(e))
+        .ok();
 
     if restart {
-        report(sink, "launch", "Restarting", 90, false);
-        files::launch_app(&exe, &dir, app_args)
-            .inspect_err(|e| log_line(e))
-            .ok();
+        if let Some(exe) = pack.installed_exe(&dir) {
+            report(sink, "launch", "Restarting", 90, false);
+            files::launch_app(&exe, &dir, app_args)
+                .inspect_err(|e| log_line(e))
+                .ok();
+        }
     }
     report(sink, "done", "Update complete", 100, true);
     log_line(&format!("update finished in {:?}", t0.elapsed()));
@@ -293,6 +374,9 @@ pub fn uninstall(pack: &AppPack, sink: Sink) -> Result<(), String> {
     report(sink, "prepare", "Locating the installation", 5, false);
 
     let dir = resolve_install_dir(pack, None);
+    let prompts = resolved_prompts(pack, registry::get_prompt_values(pack));
+    let vars = payload_vars(pack, &dir, &prompts);
+    let targets = files::payload_targets(&vars);
 
     report(sink, "identity", "Removing Windows registration", 18, false);
     match registry::get_package_full_name(pack) {
@@ -300,20 +384,22 @@ pub fn uninstall(pack: &AppPack, sink: Sink) -> Result<(), String> {
             identity::unregister_by_full_name(&name).ok();
         }
         None => {
-            identity::remove_all_registered(&pack.identity_name).ok();
+            identity::remove_all_registered(pack.identity_name()).ok();
         }
     }
 
     report(sink, "files", "Deleting files", 42, false);
-    files::uninstall_files(pack, &dir);
+    files::uninstall_files(pack, &dir, &targets);
 
     report(sink, "registry", "Cleaning up", 72, false);
     registry::remove_uninstall_record(pack);
     registry::remove_autostart(pack);
+    registry::remove_registry_values(&pack.registry_values);
     registry::remove_app_key(pack);
 
-    let store = &pack.app_name;
-    let _ = run_hidden("certutil", &["-user", "-delstore", "TrustedPeople", store]);
+    if let Some(publisher) = pack.identity_publisher() {
+        let _ = run_hidden("certutil", &["-user", "-delstore", "TrustedPeople", publisher]);
+    }
 
     files::cleanup_temp_uninstaller();
 

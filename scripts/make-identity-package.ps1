@@ -22,7 +22,21 @@ $cfg = Get-Content $Config -Raw | ConvertFrom-Json
 $base = Split-Path -Parent (Resolve-Path $Config)
 
 $versionSource = Join-Path $base $cfg.versionSource
-$version = "$((Get-Content $versionSource -Raw | ConvertFrom-Json).version).0"
+$raw = Get-Content $versionSource -Raw
+$version = $null
+try { $version = ($raw | ConvertFrom-Json).version } catch { }
+# Native Rust apps point versionSource at Cargo.toml, which is TOML, not JSON:
+# read the [package] table's version in that case.
+if (-not $version) {
+    $inPackage = $false
+    foreach ($line in ($raw -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if ($trimmed.StartsWith("[")) { $inPackage = ($trimmed -eq "[package]"); continue }
+        if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+    }
+}
+if (-not $version) { throw "Could not read the app version from $versionSource (expected a JSON version key or a [package] version)." }
+$version = "$version.0"
 $outDir = Join-Path $base (Split-Path -Parent $cfg.msixPath)
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 

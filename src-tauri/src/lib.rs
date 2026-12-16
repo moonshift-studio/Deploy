@@ -54,6 +54,7 @@ pub fn run_ui(mode: Mode) {
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::choose_dir,
+            commands::choose_file,
             commands::begin_install,
             commands::begin_update,
             commands::begin_uninstall,
@@ -196,12 +197,18 @@ pub fn headless(mode: Mode) -> i32 {
         } => engine::update(&pack, None, &app_args, restart, &mut sink),
         Mode::Uninstall { .. } => engine::uninstall(&pack, &mut sink),
         Mode::Install { dir } => {
+            let prompts = pack
+                .prompts
+                .iter()
+                .map(|prompt| (prompt.id.clone(), prompt.resolved_default()))
+                .collect();
             let opts = engine::InstallOptions {
                 dir: dir.unwrap_or_else(|| pack.resolved_default_dir()),
                 start_menu: true,
                 desktop: false,
                 autostart: true,
                 launch_after: false,
+                prompts,
             };
             engine::install(&pack, &opts, &mut sink)
         }
