@@ -76,30 +76,101 @@ pub fn kill_processes(processes: &[String], retries: u32) -> bool {
     if processes.is_empty() {
         return true;
     }
+    let self_pid = std::process::id();
     for attempt in 0..retries {
-        let mut alive = false;
-        for name in processes {
-            if process_running(name) {
-                alive = true;
-                let _ = run_hidden("taskkill", &["/IM", name, "/F", "/T"]);
-            }
-        }
-        if !alive {
+        let snapshot = process_snapshot();
+        let mut tree: HashSet<u32> = snapshot
+            .iter()
+            .filter(|p| {
+                processes
+                    .iter()
+                    .any(|name| p.name.eq_ignore_ascii_case(name))
+            })
+            .map(|p| p.pid)
+            .collect();
+        if tree.is_empty() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(700));
+        loop {
+            let before = tree.len();
+            for p in &snapshot {
+                if tree.contains(&p.parent) {
+                    tree.insert(p.pid);
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        // An update installer is launched by the very app it is replacing,
+        // so killing the app's process tree must never take out this process.
+        tree.remove(&self_pid);
+        let mut pids: Vec<u32> = tree.into_iter().collect();
+        pids.sort_unstable();
+        for pid in pids {
+            run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]).ok();
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        let still_alive = process_snapshot().iter().any(|p| {
+            p.pid != self_pid
+                && processes
+                    .iter()
+                    .any(|name| p.name.eq_ignore_ascii_case(name))
+        });
+        if !still_alive {
+            return true;
+        }
         log_line(&format!("kill attempt {attempt} left processes running"));
     }
-    let still: Vec<&String> = processes.iter().filter(|p| process_running(p)).collect();
-    still.is_empty()
+    let snapshot = process_snapshot();
+    !snapshot.iter().any(|p| {
+        p.pid != self_pid
+            && processes
+                .iter()
+                .any(|name| p.name.eq_ignore_ascii_case(name))
+    })
 }
 
-fn process_running(name: &str) -> bool {
-    let filter = format!("imagename eq {name}");
-    match run_hidden("tasklist", &["/FI", &filter, "/NH"]) {
-        Ok(out) => out.to_ascii_lowercase().contains(&name.to_ascii_lowercase()),
-        Err(_) => false,
+struct ProcessInfo {
+    pid: u32,
+    parent: u32,
+    name: String,
+}
+
+fn process_snapshot() -> Vec<ProcessInfo> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut out = Vec::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return out;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+        loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            out.push(ProcessInfo {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                name: String::from_utf16_lossy(&entry.szExeFile[..end]),
+            });
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
     }
+    let _ = unsafe { CloseHandle(snapshot) };
+    out
 }
 
 fn write_file(dest: &str, bytes: &[u8]) -> Result<(), String> {
