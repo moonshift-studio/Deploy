@@ -10,7 +10,7 @@ use crate::cert;
 use crate::files;
 use crate::identity;
 use crate::registry;
-use crate::util::{log_line, run_hidden};
+use crate::util::log_line;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Progress {

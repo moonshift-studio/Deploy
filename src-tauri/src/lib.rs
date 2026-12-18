@@ -208,6 +208,7 @@ pub fn headless(mode: Mode) -> i32 {
                 desktop: false,
                 autostart: true,
                 launch_after: false,
+                use_identity: true,
                 prompts,
             };
             engine::install(&pack, &opts, &mut sink)
