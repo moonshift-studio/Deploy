@@ -167,6 +167,7 @@ pub async fn begin_install(
     desktop: bool,
     autostart: bool,
     launch_after: bool,
+    use_identity: bool,
     prompts: HashMap<String, String>,
 ) -> Result<(), String> {
     let pack = AppPack::embedded();
@@ -176,6 +177,7 @@ pub async fn begin_install(
         desktop,
         autostart,
         launch_after,
+        use_identity,
         prompts,
     };
     std::thread::spawn(move || {

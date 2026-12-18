@@ -62,6 +62,7 @@ export const beginInstall = (opts: {
   desktop: boolean;
   autostart: boolean;
   launchAfter: boolean;
+  useIdentity: boolean;
   prompts: Record<string, string>;
 }) => invoke("begin_install", opts);
 

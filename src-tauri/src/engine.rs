@@ -27,6 +27,7 @@ pub struct InstallOptions {
     pub desktop: bool,
     pub autostart: bool,
     pub launch_after: bool,
+    pub use_identity: bool,
     pub prompts: HashMap<String, String>,
 }
 
@@ -158,17 +159,20 @@ pub fn install(pack: &AppPack, opts: &InstallOptions, sink: Sink) -> Result<(), 
     if !CERT_CER.map_or(true, |b| b.is_empty()) {
         if let Some(publisher) = pack.identity_publisher() {
             report(sink, "cert", "Establishing trust", 34, false);
-            cert::trust_certificate(CERT_CER.unwrap_or(&[]), publisher, has_identity()).map_err(
-                |e| {
-                    report_err(sink, "cert", &e, 38);
-                    e
-                },
-            )?;
+            cert::trust_certificate(
+                CERT_CER.unwrap_or(&[]),
+                publisher,
+                opts.use_identity && has_identity(),
+            )
+            .map_err(|e| {
+                report_err(sink, "cert", &e, 38);
+                e
+            })?;
         }
     }
 
     let mut package_full_name = None;
-    if has_identity() {
+    if opts.use_identity && has_identity() {
         report(sink, "identity", "Registering with Windows", 52, false);
         let existing = identity::find_registered_package_full_names(pack.identity_name())
             .unwrap_or_default();
@@ -396,9 +400,9 @@ pub fn uninstall(pack: &AppPack, sink: Sink) -> Result<(), String> {
     registry::remove_autostart(pack);
     registry::remove_registry_values(&pack.registry_values);
     registry::remove_app_key(pack);
-
+    report(sink, "cert", "Removing trust", 84, false);
     if let Some(publisher) = pack.identity_publisher() {
-        let _ = run_hidden("certutil", &["-user", "-delstore", "TrustedPeople", publisher]);
+        cert::untrust_certificate(publisher).ok();
     }
 
     files::cleanup_temp_uninstaller();

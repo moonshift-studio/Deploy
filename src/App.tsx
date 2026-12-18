@@ -89,6 +89,7 @@ export default function App() {
     desktop: false,
     autostart: true,
     launchAfter: true,
+    useIdentity: true,
   });
   const modeRef = useRef<"install" | "update" | "uninstall">("install");
 
@@ -149,6 +150,7 @@ export default function App() {
       desktop: opts.desktop,
       autostart: opts.autostart,
       launchAfter: opts.launchAfter,
+      useIdentity: opts.useIdentity,
       prompts: promptValues,
     });
   };
@@ -255,6 +257,19 @@ export default function App() {
                       checked={opts.launchAfter}
                       onChange={(v) => setOpts({ ...opts, launchAfter: v })}
                     />
+                  )}
+                  {info.has_identity_package && (
+                    <div className="toggle-row-group">
+                      <Toggle
+                        label="Enable Windows identity features"
+                        checked={opts.useIdentity}
+                        onChange={(v) => setOpts({ ...opts, useIdentity: v })}
+                      />
+                      <p className="muted left xsmall mt-1">
+                        Required for some Windows features (like high-performance screen capture).
+                        This adds a self-signed certificate to your trusted root stores.
+                      </p>
+                    </div>
                   )}
                 </div>
                 <ArrowButton onAdvance={advance} enabled={arrowEnabled} />

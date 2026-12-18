@@ -235,11 +235,16 @@ body {
   min-width: 0;
 }
 
-.muted {
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.5;
-  text-align: center;
+.muted.left {
+  text-align: left;
+}
+
+.mt-1 {
+  margin-top: 4px;
+}
+
+.xsmall {
+  font-size: 11px;
 }
 
 .prompt-description {
@@ -275,15 +280,14 @@ body {
   flex-direction: column;
 }
 
-.toggle-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+.toggle-row-group {
   padding: 5px 2px;
   border-bottom: 1px solid #1a1a1e;
-  color: var(--text);
-  font-size: 13px;
+}
+
+.toggle-row-group .toggle-row {
+  padding: 0;
+  border-bottom: none;
 }
 
 .toggle-row:hover {
